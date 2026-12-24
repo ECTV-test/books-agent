@@ -3,8 +3,29 @@
 //         /api/structure, /api/detect-level, /api/adapt, /api/translate, /api/describe,
 //         /api/models (POST), /api/generate-cover (POST)
 
-const ADAPT_MODELS     = ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini', 'gpt-4.1', 'gpt-4.1-nano'];
-const TRANSLATE_MODELS = ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini', 'gpt-4.1', 'gpt-4.1-nano'];
+// Models. Check retirements at https://developers.openai.com/api/docs/deprecations
+const ADAPT_MODELS      = ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol'];
+const TRANSLATE_MODELS  = ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol'];
+const DEFAULT_ADAPT     = 'gpt-6.1-terra';
+const DEFAULT_TRANSLATE = 'gpt-6-luna';
+const UTILITY_MODEL     = 'gpt-6-luna';          // structure, level, descriptions, image prompts
+const IMAGE_MODEL       = 'gpt-image-2.6-flare';
+
+// These are reasoning models: they think (and bill for it) by default, so turn it off.
+// gpt-6.2-sol rejects "none", its minimum is "low".
+// They also take max_completion_tokens instead of max_tokens; temperature is not sent,
+// because reasoning models can answer HTTP 400 to it.
+const reasoningEffort = (model) => (model === 'gpt-6.2-sol' ? 'low' : 'none');
+
+// KV may still hold a retired model chosen in Admin earlier — fall back to the default.
+async function getAdaptModel(env) {
+  const saved = await env.KV.get('adapt_model');
+  return ADAPT_MODELS.includes(saved) ? saved : DEFAULT_ADAPT;
+}
+async function getTranslateModel(env) {
+  const saved = await env.KV.get('translate_model');
+  return TRANSLATE_MODELS.includes(saved) ? saved : DEFAULT_TRANSLATE;
+}
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -93,8 +114,8 @@ export default {
 
 async function getConfig(env) {
   const provider      = await env.KV.get('active_provider')   || 'openai';
-  const adaptModel    = await env.KV.get('adapt_model')        || 'gpt-4.1';
-  const translateModel = await env.KV.get('translate_model')   || 'gpt-4o-mini';
+  const adaptModel    = await getAdaptModel(env);
+  const translateModel = await getTranslateModel(env);
   return json({
     provider,
     adaptModel,
@@ -161,7 +182,7 @@ async function detectStructure(request, env) {
   // candidates: standalone short lines from the full text (potential story titles)
 
   const result = await openai(env.OPENAI_API_KEY, {
-    model: 'gpt-4o-mini',
+    model: UTILITY_MODEL,
     messages: [
       {
         role: 'system',
@@ -187,8 +208,7 @@ or
         content: `Text beginning (first 6000 chars):\n${sample}\n\n---\nStandalone short lines found throughout the text (potential titles):\n${candidates.map((c, i) => `${i + 1}. ${c}`).join('\n')}`,
       },
     ],
-    max_tokens: 600,
-    temperature: 0,
+    max_completion_tokens: 600,
     response_format: { type: 'json_object' },
   });
 
@@ -209,7 +229,7 @@ async function detectLevel(request, env) {
   const { text } = await request.json();
 
   const result = await openai(env.OPENAI_API_KEY, {
-    model: 'gpt-4.1-mini',
+    model: UTILITY_MODEL,
     messages: [
       {
         role: 'system',
@@ -217,11 +237,11 @@ async function detectLevel(request, env) {
       },
       { role: 'user', content: `Assess CEFR level:\n\n${text.slice(0, 2000)}` },
     ],
-    max_tokens: 5,
-    temperature: 0,
+    max_completion_tokens: 16,
   });
 
-  const level = result.choices[0].message.content.trim().toUpperCase();
+  const answer = result.choices[0].message.content.trim().toUpperCase();
+  const level = answer.match(/[ABC][12]/)?.[0] || answer;
   return json({ level });
 }
 
@@ -229,7 +249,7 @@ async function detectLevel(request, env) {
 
 async function adapt(request, env) {
   const { text, fromLevel, toLevel, childrenMode } = await request.json();
-  const model = await env.KV.get('adapt_model') || 'gpt-4.1';
+  const model = await getAdaptModel(env);
 
   const childrenRules = childrenMode ? `
 
@@ -267,7 +287,6 @@ Output ONLY the adapted text, no comments or explanations.`,
       },
       { role: 'user', content: text },
     ],
-    temperature: 0.3,
   });
 
   // Guard: never let an empty [[CHAPTER:]] through in adapted output
@@ -282,7 +301,7 @@ Output ONLY the adapted text, no comments or explanations.`,
 
 async function retell(request, env) {
   const { text, childrenMode } = await request.json();
-  const model = await env.KV.get('adapt_model') || 'gpt-4.1';
+  const model = await getAdaptModel(env);
 
   const childrenRules = childrenMode ? `
 
@@ -311,7 +330,6 @@ Output ONLY the retold text, no comments or explanations.`,
       },
       { role: 'user', content: text },
     ],
-    temperature: 0.3,
   });
 
   let chN = 0;
@@ -360,7 +378,7 @@ const TRANSLATE_LEVEL_INSTRUCTIONS = {
 async function translateOpenAI(text, targetLang, level, env) {
   const langName = LANG_NAMES[targetLang] || targetLang;
   const levelInstructions = (TRANSLATE_LEVEL_INSTRUCTIONS[level] || TRANSLATE_LEVEL_INSTRUCTIONS.original)(langName);
-  const model = await env.KV.get('translate_model') || 'gpt-4o-mini';
+  const model = await getTranslateModel(env);
 
   // Tag every non-empty line with [NNN] so GPT is forced to translate
   // line-by-line — a text instruction alone ("keep each sentence on its own
@@ -397,7 +415,6 @@ Output ONLY the translated tagged lines and blank lines. No notes, no explanatio
       },
       { role: 'user', content: taggedText },
     ],
-    temperature: 0.2,
   });
 
   // Strip [NNN] tags from every line and return clean translated text
@@ -421,7 +438,7 @@ async function describe(request, env) {
   const langName = LANG_NAMES[targetLang] || 'English';
 
   const result = await openai(env.OPENAI_API_KEY, {
-    model: 'gpt-4o-mini',
+    model: UTILITY_MODEL,
     messages: [
       {
         role: 'system',
@@ -434,8 +451,7 @@ Output ONLY the description text, no labels or notes.`,
       },
       { role: 'user', content: `Book excerpt:\n${excerpt.slice(0, 3000)}` },
     ],
-    max_tokens: 150,
-    temperature: 0.5,
+    max_completion_tokens: 150,
   });
 
   return json({ description: result.choices[0].message.content.trim() });
@@ -446,9 +462,9 @@ Output ONLY the description text, no labels or notes.`,
 async function generateCover(request, env) {
   const { title, author, description } = await request.json();
 
-  // Step 1: GPT-4o-mini writes a genre-aware visual prompt for the cover
+  // Step 1: The utility model writes a genre-aware visual prompt for the cover
   const promptResult = await openai(env.OPENAI_API_KEY, {
-    model: 'gpt-4o-mini',
+    model: UTILITY_MODEL,
     messages: [{
       role: 'user',
       content: `Write a detailed visual prompt for an AI image generator to create a book cover illustration.
@@ -471,7 +487,7 @@ Rules:
 - Professional quality, painterly or illustrative style
 - Output ONLY the visual prompt. No explanation. Max 90 words.`,
     }],
-    max_tokens: 150,
+    max_completion_tokens: 150,
   });
 
   const visualPrompt = promptResult.choices[0].message.content.trim()
@@ -484,7 +500,7 @@ Rules:
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      model: 'gpt-image-1',
+      model: IMAGE_MODEL,
       prompt: visualPrompt,
       n: 1,
       size: '1024x1536',
@@ -509,9 +525,9 @@ async function generateChapterImage(request, env) {
     comic:      'comic book style, bold ink outlines, vivid saturated colors, dynamic composition',
   }[imageStyle] || 'atmospheric artistic illustration';
 
-  // Step 1: GPT-4o-mini writes a focused visual scene prompt
+  // Step 1: The utility model writes a focused visual scene prompt
   const promptResult = await openai(env.OPENAI_API_KEY, {
-    model: 'gpt-4o-mini',
+    model: UTILITY_MODEL,
     messages: [
       {
         role: 'system',
@@ -527,14 +543,13 @@ Output ONLY the image prompt, no labels or explanations.`,
         content: `Book: "${title}"\n\nChapter excerpt:\n${chapterText}`,
       },
     ],
-    max_tokens: 120,
-    temperature: 0.7,
+    max_completion_tokens: 120,
   });
 
   const imagePrompt = promptResult.choices[0].message.content.trim()
     + `. ${styleDesc}. No text, no letters, no faces.`;
 
-  // Step 2: GPT Image 1 generates the illustration
+  // Step 2: The image model generates the illustration
   const imgResponse = await fetch('https://api.openai.com/v1/images/generations', {
     method: 'POST',
     headers: {
@@ -542,7 +557,7 @@ Output ONLY the image prompt, no labels or explanations.`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      model: 'gpt-image-1',
+      model: IMAGE_MODEL,
       prompt: imagePrompt,
       n: 1,
       size: '1024x1024',
@@ -565,7 +580,7 @@ async function batchSubmit(request, env) {
   // excerpt: first 2 chapters joined (for describe)
   // jobId: generated by frontend (alphanumeric, no underscores)
 
-  const translateModel = await env.KV.get('translate_model') || 'gpt-4o-mini';
+  const translateModel = await getTranslateModel(env);
   const ALL_LEVELS = ['original', 'b2', 'b1', 'a2', 'a1'];
   const languages  = meta.languages || [];
   const requests   = [];
@@ -591,6 +606,7 @@ async function batchSubmit(request, env) {
           url: '/v1/chat/completions',
           body: {
             model: translateModel,
+            reasoning_effort: reasoningEffort(translateModel),
             messages: [
               {
                 role: 'system',
@@ -598,7 +614,6 @@ async function batchSubmit(request, env) {
               },
               { role: 'user', content: taggedText },
             ],
-            temperature: 0.2,
           },
         });
       }
@@ -613,13 +628,13 @@ async function batchSubmit(request, env) {
       method: 'POST',
       url: '/v1/chat/completions',
       body: {
-        model: 'gpt-4o-mini',
+        model: UTILITY_MODEL,
+        reasoning_effort: reasoningEffort(UTILITY_MODEL),
         messages: [{
           role: 'user',
           content: `Write a compelling 2-3 sentence book description (blurb) for a language learning app.\nBook: "${meta.title}" by ${meta.author || 'Unknown'}\nExcerpt:\n${excerpt}\nLanguage: ${langName}.\nOutput only the description, nothing else.`,
         }],
-        max_tokens: 200,
-        temperature: 0.7,
+        max_completion_tokens: 200,
       },
     });
   }
@@ -831,7 +846,7 @@ async function openai(apiKey, body) {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ reasoning_effort: reasoningEffort(body.model), ...body }),
   });
 
   if (!response.ok) {
